@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Banana Bolt VR</title>
+<link href="https://fonts.googleapis.com/css2?family=Bungee&family=Nunito:wght@500;800&display=swap" rel="stylesheet">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#173642;color:#fff6dc;font:500 16px/1.5 Nunito,system-ui,sans-serif}
+canvas{display:block;touch-action:none}
+#menu{position:fixed;inset:0;overflow:auto;display:grid;place-content:center;padding:24px;background:#173642e8}
+#menu[hidden]{display:none}
+#menu div{max-width:32rem}
+h1{font:400 clamp(2.2rem,9vw,4.5rem)/1 Bungee,Impact,sans-serif;color:#ffd23f;margin:0}
+button{font:800 1rem Nunito,system-ui,sans-serif;padding:14px 20px;border:0;border-radius:12px;background:#ffd23f;color:#173642;margin:0 8px 8px 0;cursor:pointer}
+button:disabled{opacity:.45}
+</style>
+</head>
+<body>
+<div id="menu"><div>
+<h1>Banana Bolt</h1>
+<p>Grab all 10 bananas before the red Grumble tags you. Get up high to stay out of reach.</p>
+<p><b>Gorilla:</b> push off the ground and walls with your hands.<br><b>Joystick:</b> left stick moves, A jumps.<br>B or Y swaps movement. Right stick turns.</p>
+<button id="vr" disabled>Checking for headset…</button><button id="flat">Try on desktop</button>
+<p id="why" role="status"></p>
+<p>Desktop: WASD to move, drag to look, Space to jump.</p>
+</div></div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.149.0/build/three.min.js"></script>
+<script>
+const V=(x=0,y=0,z=0)=>new THREE.Vector3(x,y,z);
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setSize(innerWidth,innerHeight);
+renderer.xr.enabled=true;
+document.body.appendChild(renderer.domElement);
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x7ec4cf);
+scene.fog=new THREE.Fog(0x7ec4cf,20,55);
+scene.add(new THREE.HemisphereLight(0xffffff,0x35552f,.9));
+const sun=new THREE.DirectionalLight(0xfff0c0,.6);sun.position.set(5,10,3);scene.add(sun);
+const camera=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,.05,100);
+camera.rotation.order='YXZ';
+const rig=new THREE.Group();rig.add(camera);scene.add(rig);
+
+// World: every solid box is also a collider
+const solids=[];
+function box(x,y,z,w,h,d,color,solid=true,parent=scene){
+  const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),new THREE.MeshLambertMaterial({color}));
+  m.position.set(x,y,z);parent.add(m);
+  if(solid)solids.push(new THREE.Box3().setFromCenterAndSize(m.position,V(w,h,d)));
+}
+box(0,-1,0,40,2,40,0x4f8a43);
+for(const s of [-20.5,20.5]){box(0,4,s,42,8,1,0x2f5a3a);box(s,4,0,1,8,42,0x2f5a3a);}
+for(const [x,z] of [[-4,-5],[5,-7],[-9,4],[8,4],[-6,10],[4,12],[12,-12],[-13,-11],[14,9],[0,-15]]){
+  box(x,3,z,.8,6,.8,0x6b4a32);box(x,6.5,z,3,1,3,0x2e6b3f);
+}
+for(const p of [[-2,.4,-9,2,.8,2],[.2,.9,-10,2,1.8,2],[2.6,1.4,-9,2,2.8,2],[9,1,-2,3,2,3],
+  [-8.4,.6,-4,1.2,1.2,1.2],[-10,1.2,-4,2,2.4,5],[2,.6,6,4,1.2,1],[-14,.5,13,3,1,3]]) box(...p,0x8d8a7a);
+
+const bananas=[[0,1,-4],[2.6,3.4,-9],[.2,2.4,-10],[9,2.6,-2],[-10,3,-4],[2,1.8,6],[-14,1.6,13],[15,1,-3],[10,1,15],[-3,1,16]].map(p=>{
+  const m=new THREE.Mesh(new THREE.TorusGeometry(.22,.07,8,16,2.3),new THREE.MeshLambertMaterial({color:0xffd23f,emissive:0x665000}));
+  m.position.set(...p);scene.add(m);return m;
+});
+
+const foe=new THREE.Group();scene.add(foe);
+box(0,0,0,.8,1,.7,0xe4572e,false,foe);box(0,.75,0,.55,.5,.55,0xe4572e,false,foe);
+for(const x of [-.13,.13])box(x,.82,.29,.1,.1,.03,0xffffff,false,foe);
+
+const hands=[0,1].map(i=>{
+  const grip=renderer.xr.getControllerGrip(i);rig.add(grip);
+  const mesh=new THREE.Mesh(new THREE.IcosahedronGeometry(.09,1),new THREE.MeshLambertMaterial({color:0xffd9a0}));
+  scene.add(mesh);
+  return {grip,mesh,anchor:null,normal:null};
+});
+
+// Head-locked scoreboard
+const cv=document.createElement('canvas');cv.width=512;cv.height=96;
+const tex=new THREE.CanvasTexture(cv);
+const hud=new THREE.Mesh(new THREE.PlaneGeometry(.8,.15),new THREE.MeshBasicMaterial({map:tex,transparent:true,depthTest:false,fog:false}));
+hud.position.set(0,.32,-1.2);hud.renderOrder=9;camera.add(hud);
+let hudText='';
+
+let mode='gorilla',vel=V(),grounded=false,held=false,playing=false;
+let got=0,time=0,tags=0,grace=4,won=false,swapWas=false,jumpWas=false,turnReady=true;
+const headW=()=>camera.position.clone().applyQuaternion(rig.quaternion).add(rig.position);
+const release=()=>hands.forEach(h=>h.anchor=null);
+function spawn(){
+  const o=camera.position.clone().applyQuaternion(rig.quaternion);
+  rig.position.set(-o.x,0,-o.z);vel.set(0,0,0);release();
+  foe.position.set(14,.6,14);grace=4;
+}
+function restart(){got=time=tags=0;won=false;bananas.forEach(b=>b.visible=true);spawn();}
+
+// Push a sphere out of every box it overlaps
+function collide(p,r){
+  const pos=p.clone();let normal=null,floor=false;
+  for(const b of solids){
+    const q=b.clampPoint(pos,V()),d=pos.distanceTo(q);
+    if(d>=r)continue;
+    let n;
+    if(d>1e-5)n=pos.clone().sub(q).divideScalar(d);
+    else{
+      let best=1e9;
+      for(const a of ['x','y','z'])for(const s of [-1,1]){
+        const face=s<0?b.min[a]:b.max[a],depth=Math.abs(pos[a]-face);
+        if(depth<best){best=depth;n=V();n[a]=s;q.copy(pos);q[a]=face;}
+      }
+    }
+    pos.copy(q).addScaledVector(n,r);normal=n;
+    if(n.y>.5)floor=true;
+  }
+  return {pos,normal,floor};
+}
+
+const keys={};let yaw=0,pitch=0,drag=false;
+addEventListener('keydown',e=>{keys[e.code]=true;if(e.code==='Space')e.preventDefault();});
+addEventListener('keyup',e=>keys[e.code]=false);
+renderer.domElement.addEventListener('pointerdown',()=>drag=true);
+addEventListener('pointerup',()=>drag=false);
+addEventListener('pointermove',e=>{
+  if(!drag||renderer.xr.isPresenting)return;
+  yaw-=e.movementX*.004;pitch=Math.max(-1.4,Math.min(1.4,pitch-e.movementY*.004));
+});
+
+function input(xr){
+  const i={x:0,y:0,turn:0,swap:false,jump:false};
+  if(!xr){
+    i.x=(keys.KeyD?1:0)-(keys.KeyA?1:0);i.y=(keys.KeyS?1:0)-(keys.KeyW?1:0);i.jump=!!keys.Space;
+    return i;
+  }
+  for(const src of renderer.xr.getSession().inputSources){
+    const g=src.gamepad;if(!g)continue;
+    if(src.handedness==='left'){i.x=g.axes[2]||0;i.y=g.axes[3]||0;}
+    else i.turn=g.axes[2]||0;
+    i.jump=i.jump||!!g.buttons[4]?.pressed;
+    i.swap=i.swap||!!g.buttons[5]?.pressed;
+  }
+  return i;
+}
+
+function step(dt,xr){
+  const i=input(xr),move=xr?mode:'joystick';
+  if(i.swap&&!swapWas){mode=mode==='gorilla'?'joystick':'gorilla';release();vel.set(0,0,0);}
+  swapWas=i.swap;
+  if(Math.abs(i.turn)>.7&&turnReady){
+    const before=headW();rig.rotation.y-=Math.sign(i.turn)*Math.PI/6;
+    rig.position.add(before.sub(headW()));turnReady=false;release();
+  }else if(Math.abs(i.turn)<.3)turnReady=true;
+  if(i.jump&&!jumpWas){
+    if(won)restart();
+    else if(move==='joystick'&&grounded)vel.y=5.2;
+  }
+  jumpWas=i.jump;
+
+  // Arms are stretched 1.7x in gorilla mode so you can reach the floor
+  const reach=move==='gorilla'?1.7:1;
+  const handW=h=>h.grip.position.clone().sub(camera.position).multiplyScalar(reach)
+    .add(camera.position).applyQuaternion(rig.quaternion).add(rig.position);
+
+  if(move==='joystick'){
+    const f=camera.getWorldDirection(V());f.y=0;f.normalize();
+    const dir=V(-f.z,0,f.x).multiplyScalar(i.x).addScaledVector(f,-i.y);
+    if(Math.hypot(i.x,i.y)<.15)dir.set(0,0,0);
+    vel.x=dir.x*3.5;vel.z=dir.z*3.5;vel.y-=9.8*dt;
+    rig.position.addScaledVector(vel,dt);
+  }else{
+    const push=V();let n=0;
+    for(const h of hands){
+      if(!h.anchor)continue;
+      const d=handW(h).sub(h.anchor);
+      if(d.dot(h.normal)>.008||d.length()>.6)h.anchor=null;
+      else{push.sub(d);n++;}
+    }
+    if(n){
+      push.divideScalar(n);rig.position.add(push);
+      vel.lerp(push.divideScalar(dt),.35).clampLength(0,7);
+    }else{
+      if(held)vel.multiplyScalar(1.2).clampLength(0,8);
+      vel.y-=9.8*dt;rig.position.addScaledVector(vel,dt);
+    }
+    held=n>0;
+  }
+
+  grounded=false;
+  for(const r of [.2,.3]){
+    const head=headW(),p=r===.2?head:V(head.x,rig.position.y+r,head.z),c=collide(p,r);
+    if(c.normal){
+      rig.position.add(c.pos.sub(p));
+      const into=vel.dot(c.normal);if(into<0)vel.addScaledVector(c.normal,-into);
+    }
+    grounded=grounded||c.floor;
+  }
+  if(grounded&&move==='gorilla'){const k=Math.exp(-8*dt);vel.x*=k;vel.z*=k;}
+
+  for(const h of hands){
+    const t=handW(h);
+    if(move==='gorilla'&&!h.anchor){
+      const c=collide(t,.09);
+      if(c.normal){h.anchor=c.pos;h.normal=c.normal;}
+    }
+    h.mesh.position.copy(h.anchor||t);h.mesh.visible=xr;
+  }
+
+  const head=headW();
+  grace-=dt;if(!won)time+=dt;
+  const to=head.clone().sub(foe.position);to.y=0;
+  const dist=to.length();
+  foe.lookAt(head.x,foe.position.y,head.z);
+  if(grace<=0&&!won){
+    foe.position.addScaledVector(to.normalize(),1.8*dt);
+    foe.position.copy(collide(foe.position,.5).pos);foe.position.y=.6;
+    if(dist<.7&&rig.position.y<1.2){tags++;spawn();}
+  }
+  for(const b of bananas){
+    b.rotation.y+=2*dt;
+    if(!b.visible)continue;
+    const body=Math.hypot(b.position.x-head.x,b.position.z-head.z)<.6&&b.position.y>rig.position.y-.2&&b.position.y<head.y+.5;
+    if(body||(xr&&hands.some(h=>h.mesh.position.distanceTo(b.position)<.35))){
+      b.visible=false;got++;won=got===bananas.length;
+    }
+  }
+  if(rig.position.y<-5)spawn();
+
+  const a=won?`You win! ${time|0}s, tagged ${tags}×`:`Bananas ${got}/10, ${xr?mode:'desktop'}`;
+  const s=won?(xr?'Press A to play again':'Press Space to play again'):grace>0?'Get ready…':'Watch out for the Grumble!';
+  if(a+s!==hudText){
+    hudText=a+s;const g=cv.getContext('2d');
+    g.fillStyle='#173642';g.fillRect(0,0,512,96);
+    g.textAlign='center';g.fillStyle='#ffd23f';g.font='bold 40px sans-serif';g.fillText(a,256,42);
+    g.fillStyle='#fff6dc';g.font='28px sans-serif';g.fillText(s,256,80);
+    tex.needsUpdate=true;
+  }
+}
+
+const clock=new THREE.Clock();
+spawn();
+renderer.setAnimationLoop(()=>{
+  const dt=Math.min(clock.getDelta(),.033),xr=renderer.xr.isPresenting;
+  if(!xr){camera.position.set(0,1.6,0);camera.rotation.set(pitch,yaw,0);}
+  if(playing)step(dt,xr);
+  renderer.render(scene,camera);
+});
+
+const menu=document.getElementById('menu'),vr=document.getElementById('vr');
+document.getElementById('flat').onclick=()=>{menu.hidden=true;playing=true;};
+(async()=>{
+  let why='';
+  if(!window.isSecureContext)why='This page needs an https:// address.';
+  else if(!navigator.xr)why='This browser has no WebXR. Open the link in your headset’s built-in browser.';
+  else try{
+    if(!await navigator.xr.isSessionSupported('immersive-vr'))why='This browser says it can’t start VR here.';
+  }catch(e){why='VR is blocked here ('+e.name+'). Open the hosted link directly in your headset’s browser.';}
+  if(why&&window.top!==window)why+=' This page is running inside another page, which can block VR.';
+  vr.textContent=why?'VR unavailable':'Enter VR';vr.disabled=!!why;
+  document.getElementById('why').textContent=why;
+})();
+vr.onclick=async()=>{
+  try{
+    const session=await navigator.xr.requestSession('immersive-vr',{requiredFeatures:['local-floor']});
+    session.addEventListener('end',()=>{menu.hidden=false;playing=false;rig.rotation.y=0;spawn();});
+    await renderer.xr.setSession(session);
+    menu.hidden=true;playing=true;restart();
+  }catch(e){vr.textContent='VR could not start, try again';}
+};
+addEventListener('resize',()=>{
+  if(renderer.xr.isPresenting)return;
+  camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);
+});
+</script>
+</body>
+</html>
